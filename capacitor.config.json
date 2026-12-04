@@ -6,12 +6,12 @@
   "plugins": {
     "StatusBar": {
       "style": "DARK",
-      "backgroundColor": "#0b0b0c",
+      "backgroundColor": "#000080",
       "overlaysWebView": true
     },
     "SplashScreen": {
       "launchShowDuration": 1200,
-      "backgroundColor": "#0b0b0c",
+      "backgroundColor": "#008080",
       "showSpinner": false,
       "androidScaleType": "CENTER_CROP",
       "splashImmersive": true,
@@ -19,7 +19,7 @@
     },
     "Keyboard": {
       "resize": "body",
-      "style": "DARK"
+      "style": "LIGHT"
     }
   },
   "server": {

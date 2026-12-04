@@ -112,16 +112,15 @@ async function scrapeUrlMetadata(rawUrl) {
 // ----------------------------------------------------------------------------
 app.get("/api/version", (c) => {
   return c.json({
-    latestVersion: "1.7.0",
+    latestVersion: "1.9.0",
     minSupportedVersion: "1.0.0",
-    releaseDate: "2026-10-16",
-    title: "🏛️ Version 1.7.0 Luxury Atelier Redesign",
+    releaseDate: "2026-12-04",
+    title: "Version 1.9.0 Time Capsule Edition",
     releaseNotes: [
-      "Obsidian & Champagne Gold luxury atelier visual system",
-      "Responsive 2-column mobile catalog & floating frosted navigation dock",
-      "Curated taxonomy reorganization across all 43 projects",
-      "Living WebGL fluid shader background with caustics and ambient glow",
-      "Hardware back button LIFO navigation and double-back to exit",
+      "90s IE5 & Win98 Time Capsule UI with sunken document directory & Start taskbar",
+      "Per-card offline ISO QR Code pass (with PNG download) & Copy URL button",
+      "New Win98 / IE5 desktop & adaptive Android app icons and splash screen",
+      "Hardware back button LIFO navigation stack & mobile >=44px touch ergonomics",
     ],
     downloadUrl: "https://github.com/ATMRaven/project-archive/releases/latest",
     apkUrl: "https://github.com/ATMRaven/project-archive/releases/latest/download/project-archive.apk",

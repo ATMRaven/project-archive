@@ -2,7 +2,7 @@
 // Service Worker — caches app shell for offline use
 // ============================================================================
 
-const CACHE_NAME = "archive-v5";
+const CACHE_NAME = "archive-v6-ie98";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -10,6 +10,7 @@ const SHELL_ASSETS = [
   "/script.js",
   "/manifest.json",
   "/icons/icon-192.png",
+  "/icons/icon-512.png",
 ];
 
 // Install — cache the app shell

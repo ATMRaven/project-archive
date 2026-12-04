@@ -1,11 +1,11 @@
 {
-  "name": "Project Archive",
-  "short_name": "Archive",
-  "description": "A curated archive of projects.",
+  "name": "Selected Work",
+  "short_name": "Selected Work",
+  "description": "Selected Work — Microsoft Internet Explorer 98 Project Archive.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0a0a0b",
-  "theme_color": "#0a0a0b",
+  "background_color": "#008080",
+  "theme_color": "#000080",
   "orientation": "any",
   "icons": [
     {
