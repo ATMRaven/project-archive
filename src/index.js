@@ -9,6 +9,175 @@ app.use("/api/*", cors());
 // In-memory cache for pending AI actions waiting for user confirmation
 const pendingAiConfirmations = new Map();
 
+const ADMIN_PASSWORD_HASHES = [
+  "37b049e345aaf2c5bba83fa43054427eac0a7a6018c6c4db722b7f6d4f6c5366", // atmr
+  "4ae84b3129a7b28b2855306d50a413373ac5b261a592b706c3d002f3e715700f", // 0440
+];
+
+const EMBEDDING_MODEL = "@cf/baai/bge-m3";
+const KEYWORD_MODELS = ["@cf/meta/llama-3.1-8b-instruct-fast", "@cf/meta/llama-3.2-3b-instruct"];
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text || "")));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function verifyAdminRequest(c, body = {}) {
+  const headerHash = safeTrim(c.req.header("x-admin-hash") || body.adminHash || "");
+  if (headerHash && ADMIN_PASSWORD_HASHES.includes(headerHash.toLowerCase())) return true;
+  const rawPass = safeTrim(c.req.header("x-admin-pass") || body.adminPass || "");
+  if (rawPass) {
+    const hashed = await sha256Hex(rawPass);
+    if (ADMIN_PASSWORD_HASHES.includes(hashed)) return true;
+  }
+  return false;
+}
+
+function withTimeout(promise, ms, label = "AI request") {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function cleanKeywordsList(raw = "") {
+  const cleaned = String(raw || "")
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/^(here\s+are|keywords|search\s+keywords|synonyms|tags)[^:\n]*:/i, "")
+    .replace(/[\r\n•·*]+/g, ",")
+    .replace(/\b\d+[.)]\s*/g, "")
+    .replace(/["'`[\]{}]/g, "");
+
+  const seen = new Set();
+  const terms = [];
+  for (const part of cleaned.split(/[,،;]+/)) {
+    const term = part.trim().replace(/^\-+|\-+$/g, "").trim();
+    if (!term || term.length < 2 || term.length > 48) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+    if (terms.length >= 24) break;
+  }
+  return terms.join(", ");
+}
+
+async function generateSearchKeywords(ai, project, timeoutMs = 6000) {
+  if (!ai) return null;
+  const sysPrompt =
+    "You generate multilingual search keywords for a personal software & web project directory. " +
+    "Output ONLY a single comma-separated list of 15 to 20 concise search terms, synonyms, related concepts, and translations covering English, French, and Arabic. " +
+    "Include everyday words a user might type when looking for this app (e.g. food, restaurant, livraison, مطعم, share files, transfert, مشاركة ملفات). " +
+    "No numbering, no explanations, no labels, no quotes—just comma-separated keywords.";
+  const userPrompt = [
+    `Title: ${project.title || ""}`,
+    `Category: ${project.category || "General"}`,
+    `Description: ${project.description || ""}`,
+    `URL: ${project.url || ""}`,
+  ].join("\n");
+
+  for (const model of KEYWORD_MODELS) {
+    try {
+      const res = await withTimeout(
+        ai.run(model, {
+          messages: [
+            { role: "system", content: sysPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          stream: false,
+          max_tokens: 180,
+          temperature: 0.25,
+        }),
+        timeoutMs,
+        `keyword-gen(${model})`
+      );
+      const raw =
+        res?.response ||
+        res?.choices?.[0]?.message?.content ||
+        (typeof res === "string" ? res : "");
+      const formatted = cleanKeywordsList(raw);
+      if (formatted && formatted.split(",").length >= 3) {
+        return formatted;
+      }
+    } catch (err) {
+      console.warn(`[Search Enrich] Keyword model ${model} failed:`, err.message);
+    }
+  }
+  return null;
+}
+
+async function generateEmbedding(ai, text, timeoutMs = 5000) {
+  if (!ai || !text || !String(text).trim()) return null;
+  const res = await withTimeout(
+    ai.run(EMBEDDING_MODEL, { text: [String(text).trim().slice(0, 1800)] }),
+    timeoutMs,
+    `embed(${EMBEDDING_MODEL})`
+  );
+  const vec = Array.isArray(res?.data?.[0])
+    ? res.data[0]
+    : Array.isArray(res?.[0])
+      ? res[0]
+      : null;
+  if (!vec || vec.length === 0) return null;
+  return vec.map((v) => Math.round(v * 1e6) / 1e6);
+}
+
+async function enrichProjectSearch(ai, project, existingKeywords = null, existingEmbedding = null, opts = {}) {
+  const { forceKeywords = true, forceEmbedding = true } = opts;
+  let search_keywords = existingKeywords || null;
+  let embedding = existingEmbedding || null;
+
+  if (!ai) return { search_keywords, embedding };
+
+  if (forceKeywords || !search_keywords) {
+    try {
+      const kw = await generateSearchKeywords(ai, project, 6000);
+      if (kw) search_keywords = kw;
+    } catch (err) {
+      console.warn("[Search Enrich] Keyword generation skipped:", err.message);
+    }
+  }
+
+  if (forceEmbedding || !embedding) {
+    try {
+      const combined = [
+        project.title,
+        project.category,
+        project.description,
+        project.url,
+        search_keywords,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+      const vec = await generateEmbedding(ai, combined, 5000);
+      if (vec) embedding = JSON.stringify(vec);
+    } catch (err) {
+      console.warn("[Search Enrich] Embedding generation skipped:", err.message);
+    }
+  }
+
+  return { search_keywords, embedding };
+}
+
+function cosineSimilarity(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length === 0) return -1;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const av = a[i];
+    const bv = b[i];
+    dot += av * bv;
+    normA += av * av;
+    normB += bv * bv;
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 0 ? dot / denom : -1;
+}
+
 // ----------------------------------------------------------------------------
 // Helper: Execute D1 queries safely
 // ----------------------------------------------------------------------------
@@ -136,9 +305,11 @@ app.get("/api/projects", async (c) => {
     const db = await getDb(c);
     const isAdmin = c.req.query("isAdmin") === "true";
 
-    let projectsQuery = "SELECT * FROM projects WHERE deleted_at IS NULL ORDER BY created_at DESC, display_order ASC";
+    let projectsQuery =
+      "SELECT id, title, description, url, category, hidden, display_order, created_at, clicks, deleted_at, search_keywords FROM projects WHERE deleted_at IS NULL ORDER BY created_at DESC, display_order ASC";
     if (!isAdmin) {
-      projectsQuery = "SELECT * FROM projects WHERE hidden = 0 AND deleted_at IS NULL ORDER BY created_at DESC, display_order ASC";
+      projectsQuery =
+        "SELECT id, title, description, url, category, hidden, display_order, created_at, clicks, deleted_at, search_keywords FROM projects WHERE hidden = 0 AND deleted_at IS NULL ORDER BY created_at DESC, display_order ASC";
     }
 
     const [projectsRes, categoryOrdersRes] = await Promise.all([
@@ -212,23 +383,36 @@ app.post("/api/projects", async (c) => {
     const id = crypto.randomUUID();
     const isHidden = hidden ? 1 : 0;
     const nowIso = new Date().toISOString();
+    const cleanTitle = safeTrim(title);
+    const cleanDesc = safeTrim(description);
+    const cleanUrl = safeTrim(url);
+    const cleanCat = category ? safeTrim(category) : null;
+
+    // Non-blocking fault-tolerant write-time enrichment (EN/FR/AR keywords + bge-m3 embedding)
+    const { search_keywords, embedding } = await enrichProjectSearch(c.env.AI, {
+      title: cleanTitle,
+      description: cleanDesc,
+      url: cleanUrl,
+      category: cleanCat,
+    });
 
     await db
       .prepare(
-        "INSERT INTO projects (id, title, description, url, category, hidden, display_order, created_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL)"
+        "INSERT INTO projects (id, title, description, url, category, hidden, display_order, created_at, deleted_at, search_keywords, embedding) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?)"
       )
-      .bind(id, safeTrim(title), safeTrim(description), safeTrim(url), category ? safeTrim(category) : null, isHidden, nowIso)
+      .bind(id, cleanTitle, cleanDesc, cleanUrl, cleanCat, isHidden, nowIso, search_keywords, embedding)
       .run();
 
     const newProject = {
       id,
-      title: safeTrim(title),
-      description: safeTrim(description),
-      url: safeTrim(url),
-      category: category ? safeTrim(category) : null,
+      title: cleanTitle,
+      description: cleanDesc,
+      url: cleanUrl,
+      category: cleanCat,
       hidden: Boolean(hidden),
       display_order: 0,
       created_at: nowIso,
+      search_keywords,
     };
 
     return c.json({ success: true, project: newProject }, 201);
@@ -277,11 +461,18 @@ app.post("/api/ai/confirm", async (c) => {
           const isHidden = act.hidden ? 1 : 0;
           const nowIso = new Date().toISOString();
 
+          const { search_keywords, embedding } = await enrichProjectSearch(c.env.AI, {
+            title: finalTitle,
+            description: finalDesc,
+            url: finalUrl,
+            category: finalCat,
+          });
+
           await db
             .prepare(
-              "INSERT INTO projects (id, title, description, url, category, hidden, display_order, created_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL)"
+              "INSERT INTO projects (id, title, description, url, category, hidden, display_order, created_at, deleted_at, search_keywords, embedding) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?)"
             )
-            .bind(id, finalTitle, finalDesc, finalUrl, finalCat, isHidden, nowIso)
+            .bind(id, finalTitle, finalDesc, finalUrl, finalCat, isHidden, nowIso, search_keywords, embedding)
             .run();
 
           createdProjectResult = {
@@ -293,6 +484,7 @@ app.post("/api/ai/confirm", async (c) => {
             hidden: isHidden === 1,
             display_order: 0,
             created_at: nowIso,
+            search_keywords,
           };
         } else if (act.action === "update_project" && act.id) {
           const existing = await db.prepare("SELECT * FROM projects WHERE id = ?").bind(act.id).first();
@@ -303,9 +495,31 @@ app.post("/api/ai/confirm", async (c) => {
             const category = act.category !== undefined ? safeTrim(act.category, existing.category) : existing.category;
             const hidden = act.hidden !== undefined ? (act.hidden ? 1 : 0) : (existing.hidden ? 1 : 0);
 
+            const contentChanged =
+              title !== existing.title ||
+              description !== existing.description ||
+              url !== existing.url ||
+              category !== existing.category;
+
+            let search_keywords = existing.search_keywords || null;
+            let embedding = existing.embedding || null;
+            if (contentChanged || !search_keywords || !embedding) {
+              const enriched = await enrichProjectSearch(
+                c.env.AI,
+                { title, description, url, category },
+                search_keywords,
+                embedding,
+                { forceKeywords: contentChanged || !search_keywords, forceEmbedding: contentChanged || !embedding }
+              );
+              search_keywords = enriched.search_keywords;
+              embedding = enriched.embedding;
+            }
+
             await db
-              .prepare("UPDATE projects SET title = ?, description = ?, url = ?, category = ?, hidden = ? WHERE id = ?")
-              .bind(title, description, url, category, hidden, act.id)
+              .prepare(
+                "UPDATE projects SET title = ?, description = ?, url = ?, category = ?, hidden = ?, search_keywords = ?, embedding = ? WHERE id = ?"
+              )
+              .bind(title, description, url, category, hidden, search_keywords, embedding, act.id)
               .run();
           }
         } else if (act.action === "delete_project" && act.id) {
@@ -648,17 +862,178 @@ app.put("/api/projects/:id", async (c) => {
     const category = body.category !== undefined ? (body.category ? safeTrim(body.category) : null) : existing.category;
     const hidden = body.hidden !== undefined ? (body.hidden ? 1 : 0) : existing.hidden;
 
+    const contentChanged =
+      title !== existing.title ||
+      description !== existing.description ||
+      url !== existing.url ||
+      category !== existing.category;
+
+    let search_keywords = existing.search_keywords || null;
+    let embedding = existing.embedding || null;
+
+    if (contentChanged || !search_keywords || !embedding) {
+      const enriched = await enrichProjectSearch(
+        c.env.AI,
+        { title, description, url, category },
+        search_keywords,
+        embedding,
+        { forceKeywords: contentChanged || !search_keywords, forceEmbedding: contentChanged || !embedding }
+      );
+      search_keywords = enriched.search_keywords;
+      embedding = enriched.embedding;
+    }
+
     await db
       .prepare(
-        "UPDATE projects SET title = ?, description = ?, url = ?, category = ?, hidden = ? WHERE id = ?"
+        "UPDATE projects SET title = ?, description = ?, url = ?, category = ?, hidden = ?, search_keywords = ?, embedding = ? WHERE id = ?"
       )
-      .bind(title, description, url, category, hidden, id)
+      .bind(title, description, url, category, hidden, search_keywords, embedding, id)
       .run();
 
-    return c.json({ success: true });
+    return c.json({ success: true, search_keywords });
   } catch (err) {
     console.error("[API] Error updating project:", err);
     return c.json({ error: "Failed to update project", details: err.message }, 500);
+  }
+});
+
+// ----------------------------------------------------------------------------
+// API: Tier 2 Multilingual Semantic Search (@cf/baai/bge-m3 cosine similarity)
+// ----------------------------------------------------------------------------
+app.post("/api/search/semantic", async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const query = safeTrim(body.query || "");
+    const isAdmin = Boolean(body.isAdmin);
+    const limit = Math.min(Math.max(Number(body.limit) || 8, 1), 20);
+    const threshold = typeof body.threshold === "number" ? body.threshold : 0.45;
+
+    if (query.length < 3) {
+      return c.json({ ok: true, matches: [] });
+    }
+    if (!c.env.AI) {
+      return c.json({ ok: false, matches: [], fallback: true });
+    }
+
+    let queryVec = null;
+    try {
+      queryVec = await generateEmbedding(c.env.AI, query, 2200);
+    } catch (err) {
+      console.warn("[Semantic Search] Query embedding failed:", err.message);
+      return c.json({ ok: false, matches: [], fallback: true });
+    }
+
+    if (!queryVec) {
+      return c.json({ ok: false, matches: [], fallback: true });
+    }
+
+    const db = await getDb(c);
+    const sql = isAdmin
+      ? "SELECT id, embedding FROM projects WHERE deleted_at IS NULL AND embedding IS NOT NULL"
+      : "SELECT id, embedding FROM projects WHERE hidden = 0 AND deleted_at IS NULL AND embedding IS NOT NULL";
+    const rows = (await db.prepare(sql).all()).results || [];
+
+    const scored = [];
+    for (const row of rows) {
+      try {
+        const vec = JSON.parse(row.embedding);
+        const score = cosineSimilarity(queryVec, vec);
+        if (score >= threshold) {
+          scored.push({ id: row.id, score: Math.round(score * 1000) / 1000 });
+        }
+      } catch {}
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return c.json({
+      ok: true,
+      model: EMBEDDING_MODEL,
+      matches: scored.slice(0, limit),
+    });
+  } catch (err) {
+    console.warn("[Semantic Search] Fallback triggered:", err.message);
+    return c.json({ ok: false, matches: [], fallback: true });
+  }
+});
+
+// ----------------------------------------------------------------------------
+// API: Protected Idempotent Admin Backfill for search_keywords & embedding
+// ----------------------------------------------------------------------------
+app.post("/api/admin/backfill-search", async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const authorized = await verifyAdminRequest(c, body);
+    if (!authorized) {
+      return c.json({ error: "Admin authorization required" }, 403);
+    }
+    if (!c.env.AI) {
+      return c.json({ error: "Workers AI binding unavailable" }, 503);
+    }
+
+    const db = await getDb(c);
+    const batchSize = Math.min(Math.max(Number(body.batchSize) || 5, 1), 10);
+    const force = Boolean(body.force);
+    const offset = Math.max(Number(body.offset) || 0, 0);
+
+    const selectSql = force
+      ? "SELECT id, title, description, url, category, search_keywords, embedding FROM projects WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT ? OFFSET ?"
+      : "SELECT id, title, description, url, category, search_keywords, embedding FROM projects WHERE deleted_at IS NULL AND (search_keywords IS NULL OR embedding IS NULL) ORDER BY created_at DESC LIMIT ?";
+
+    const batchRes = force
+      ? await db.prepare(selectSql).bind(batchSize, offset).all()
+      : await db.prepare(selectSql).bind(batchSize).all();
+    const rows = batchRes.results || [];
+
+    const updatedIds = [];
+    const errors = [];
+
+    for (const row of rows) {
+      try {
+        const needKw = force || !row.search_keywords;
+        const needEmb = force || !row.embedding;
+        const enriched = await enrichProjectSearch(
+          c.env.AI,
+          {
+            title: row.title,
+            description: row.description,
+            url: row.url,
+            category: row.category,
+          },
+          row.search_keywords,
+          row.embedding,
+          { forceKeywords: needKw, forceEmbedding: needEmb }
+        );
+
+        await db
+          .prepare("UPDATE projects SET search_keywords = ?, embedding = ? WHERE id = ?")
+          .bind(enriched.search_keywords, enriched.embedding, row.id)
+          .run();
+
+        updatedIds.push({
+          id: row.id,
+          title: row.title,
+          hasKeywords: Boolean(enriched.search_keywords),
+          hasEmbedding: Boolean(enriched.embedding),
+        });
+      } catch (rowErr) {
+        errors.push({ id: row.id, title: row.title, error: rowErr.message });
+      }
+    }
+
+    const remRow = await db
+      .prepare("SELECT COUNT(*) AS cnt FROM projects WHERE deleted_at IS NULL AND (search_keywords IS NULL OR embedding IS NULL)")
+      .first();
+
+    return c.json({
+      ok: true,
+      processed: rows.length,
+      remaining: remRow ? Number(remRow.cnt) : 0,
+      updatedIds,
+      errors,
+    });
+  } catch (err) {
+    console.error("[Backfill] Error:", err);
+    return c.json({ error: "Backfill failed", details: err.message }, 500);
   }
 });
 

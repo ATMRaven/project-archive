@@ -2,7 +2,7 @@
 // Service Worker — caches app shell for offline use
 // ============================================================================
 
-const CACHE_NAME = "archive-v6-ie98";
+const CACHE_NAME = "archive-v7-ie98-search";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

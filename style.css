@@ -426,6 +426,26 @@ p, input, textarea, .entry-desc, .url-well {
   box-shadow: var(--bevel-in);
 }
 
+/* Tier 2 Semantic Fallback Banner */
+.semantic-banner {
+  border: 1px solid var(--navy);
+  background: #ffffe1;
+  box-shadow: var(--bevel-in);
+  padding: 6px 10px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.semantic-banner__text {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--navy);
+  min-width: 0;
+}
+
 /* Entry Grid inside Sunken Well */
 .entries-grid {
   display: grid;

@@ -20,6 +20,7 @@ const ADMIN_PASSWORD_HASHES = [
 const CACHE_KEY = "projects_cache";
 const CACHE_ORDERS_KEY = "category_orders_cache";
 const STAR_KEY = "starred_projects";
+const SEMANTIC_CACHE_KEY = "semantic_search_cache_v1";
 
 // ============================================================================
 // State
@@ -36,6 +37,154 @@ let selectedSortMode = localStorage.getItem("sortMode") || "newest";
 let activeQrProject = null;
 let activeContextProject = null;
 let backPressExitTimer = null;
+
+// Tier 2 Semantic Fallback State
+let semanticState = { query: "", loading: false, matches: [] };
+let semanticDebounceTimer = null;
+let semanticAbortController = null;
+const semanticCache = new Map();
+try {
+  const savedSem = JSON.parse(sessionStorage.getItem(SEMANTIC_CACHE_KEY) || "{}");
+  for (const [k, v] of Object.entries(savedSem)) {
+    if (Array.isArray(v)) semanticCache.set(k, v);
+  }
+} catch {}
+
+function saveSemanticCache(key, matches) {
+  semanticCache.set(key, matches);
+  try {
+    const obj = {};
+    const entries = [...semanticCache.entries()].slice(-40);
+    for (const [k, v] of entries) obj[k] = v;
+    sessionStorage.setItem(SEMANTIC_CACHE_KEY, JSON.stringify(obj));
+  } catch {}
+}
+
+// ============================================================================
+// Tier 1 Offline Multilingual Normalization & Fuzzy Token Matching
+// ============================================================================
+function normalizeSearchText(str = "") {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .toLowerCase()
+    .trim();
+}
+
+function levenshteinBounded(a, b, maxDist) {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > maxDist) return maxDist + 1;
+  let prev = new Uint8Array(lb + 1);
+  let curr = new Uint8Array(lb + 1);
+  for (let j = 0; j <= lb; j++) prev[j] = j;
+  for (let i = 1; i <= la; i++) {
+    curr[0] = i;
+    let rowMin = i;
+    for (let j = 1; j <= lb; j++) {
+      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    [prev, curr] = [curr, prev];
+  }
+  return prev[lb];
+}
+
+function matchesTier1(project, normQuery, queryTokens) {
+  const hay = normalizeSearchText(
+    `${project.title || ""} ${project.description || ""} ${normCat(project.category)} ${project.url || ""} ${project.search_keywords || ""}`
+  );
+  if (!normQuery) return true;
+  if (hay.includes(normQuery)) return true;
+  if (queryTokens.length === 0) return false;
+
+  const words = hay.split(/[\s,،./\-_|()]+/).filter((w) => w.length >= 2);
+  for (const tok of queryTokens) {
+    if (hay.includes(tok)) continue;
+    if (tok.length < 4) return false;
+    const maxDist = tok.length >= 7 ? 2 : 1;
+    let matched = false;
+    for (const w of words) {
+      if (w.startsWith(tok) || levenshteinBounded(tok, w, maxDist) <= maxDist) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
+function cancelSemanticSearch() {
+  clearTimeout(semanticDebounceTimer);
+  semanticDebounceTimer = null;
+  if (semanticAbortController) {
+    try { semanticAbortController.abort(); } catch {}
+    semanticAbortController = null;
+  }
+  semanticState = { query: "", loading: false, matches: [] };
+}
+
+function scheduleSemanticFallback(rawQuery) {
+  const trimmed = rawQuery.trim();
+  const normQ = normalizeSearchText(trimmed);
+  if (trimmed.length < 3 || navigator.onLine === false) {
+    cancelSemanticSearch();
+    return;
+  }
+
+  const cacheKey = `${isAdmin}:${normQ}`;
+  if (semanticCache.has(cacheKey)) {
+    clearTimeout(semanticDebounceTimer);
+    semanticState = { query: normQ, loading: false, matches: semanticCache.get(cacheKey) };
+    return;
+  }
+
+  if (semanticState.query === normQ && semanticState.loading) return;
+
+  clearTimeout(semanticDebounceTimer);
+  if (semanticAbortController) {
+    try { semanticAbortController.abort(); } catch {}
+    semanticAbortController = null;
+  }
+
+  semanticState = { query: normQ, loading: true, matches: [] };
+  semanticDebounceTimer = setTimeout(async () => {
+    if (normalizeSearchText(searchQuery) !== normQ) return;
+    const controller = new AbortController();
+    semanticAbortController = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 2500);
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/search/semantic`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: trimmed, isAdmin, limit: 8, threshold: 0.45 }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (normalizeSearchText(searchQuery) !== normQ) return;
+
+      const matches = data?.ok && Array.isArray(data.matches) ? data.matches : [];
+      if (data?.ok) saveSemanticCache(cacheKey, matches);
+      semanticState = { query: normQ, loading: false, matches };
+      render();
+    } catch {
+      clearTimeout(timeoutId);
+      if (normalizeSearchText(searchQuery) !== normQ) return;
+      semanticState = { query: normQ, loading: false, matches: [] };
+      render();
+    }
+  }, 450);
+}
 
 // ============================================================================
 // DOM Helper & Native Haptics
@@ -623,30 +772,75 @@ function render() {
       <a class="start-item" href="/ping"><span>⚡ Edge Keep-Alive Ping</span></a>
     `;
 
+  const normQuery = normalizeSearchText(searchQuery);
+  const queryTokens = normQuery ? normQuery.split(/\s+/).filter((t) => t.length >= 2) : [];
+
   let list = projects.filter((p) => {
     if (selectedCategory === "favorites") {
       if (!starred.includes(String(p.id))) return false;
     } else if (selectedCategory !== "all") {
       if (normCat(p.category).toLowerCase() !== selectedCategory) return false;
     }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      const hay = `${p.title || ""} ${p.description || ""} ${normCat(p.category)} ${p.url || ""}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+    if (normQuery) {
+      if (!matchesTier1(p, normQuery, queryTokens)) return false;
     }
     return true;
   });
 
-  list.sort((a, b) => {
-    if (selectedSortMode === "oldest") return new Date(a.created_at || 0) - new Date(b.created_at || 0);
-    if (selectedSortMode === "popular") return (b.clicks || 0) - (a.clicks || 0);
-    if (selectedSortMode === "alpha") return (a.title || "").localeCompare(b.title || "");
-    return new Date(b.created_at || 0) - new Date(a.created_at || 0);
-  });
+  let showingSemantic = false;
+  if (normQuery && list.length === 0) {
+    if (normQuery.length >= 3 && navigator.onLine !== false) {
+      const cacheKey = `${isAdmin}:${normQuery}`;
+      if (semanticCache.has(cacheKey)) {
+        semanticState = { query: normQuery, loading: false, matches: semanticCache.get(cacheKey) };
+      } else if (semanticState.query !== normQuery) {
+        scheduleSemanticFallback(searchQuery);
+      }
 
-  $("dirSub").textContent = `${list.length} of ${projects.length} entries displayed`;
-  $("statusText").textContent = `Done (${list.length} items)`;
-  $("emptyState").hidden = list.length > 0;
+      if (semanticState.query === normQuery && semanticState.matches.length > 0) {
+        const byId = new Map(projects.map((p) => [String(p.id), p]));
+        list = semanticState.matches
+          .map((m) => byId.get(String(m.id)))
+          .filter(Boolean);
+        showingSemantic = list.length > 0;
+      }
+    } else {
+      cancelSemanticSearch();
+    }
+  } else {
+    if (semanticState.query || semanticDebounceTimer) cancelSemanticSearch();
+  }
+
+  if (!showingSemantic) {
+    list.sort((a, b) => {
+      if (selectedSortMode === "oldest") return new Date(a.created_at || 0) - new Date(b.created_at || 0);
+      if (selectedSortMode === "popular") return (b.clicks || 0) - (a.clicks || 0);
+      if (selectedSortMode === "alpha") return (a.title || "").localeCompare(b.title || "");
+      return new Date(b.created_at || 0) - new Date(a.created_at || 0);
+    });
+  }
+
+  const semBanner = $("semanticBanner");
+  const semBannerText = $("semanticBannerText");
+  if (semBanner && semBannerText) {
+    if (showingSemantic) {
+      semBannerText.textContent = `Related matches (${list.length}) for “${searchQuery.trim()}”`;
+      semBanner.hidden = false;
+    } else {
+      semBanner.hidden = true;
+    }
+  }
+
+  const isSearchingSemantic = Boolean(normQuery && list.length === 0 && semanticState.loading && semanticState.query === normQuery);
+  $("dirSub").textContent = isSearchingSemantic
+    ? "Searching related matches…"
+    : showingSemantic
+      ? `${list.length} related matches found`
+      : `${list.length} of ${projects.length} entries displayed`;
+  $("statusText").textContent = isSearchingSemantic
+    ? "Searching related concepts…"
+    : `Done (${list.length} items)`;
+  $("emptyState").hidden = list.length > 0 || isSearchingSemantic;
   if ($("searchClear")) $("searchClear").hidden = !searchQuery;
 
   $("grid").innerHTML = list
@@ -1483,6 +1677,16 @@ $("refreshBtn").addEventListener("click", async () => {
     showToast("Directory refreshed.");
   }, 350);
 });
+
+if ($("semanticClearBtn")) {
+  $("semanticClearBtn").addEventListener("click", () => {
+    searchQuery = "";
+    $("searchInput").value = "";
+    cancelSemanticSearch();
+    render();
+    $("searchInput").focus();
+  });
+}
 
 // Wire Admin Bar buttons
 $("addProjectBtn").addEventListener("click", () => openProjectModal());
